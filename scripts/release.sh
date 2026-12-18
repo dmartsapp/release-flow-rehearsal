@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The release commands. Each does one thing and refuses when it is not the time for it.
-#   start    VERSION=X.Y.Z  release/vX.Y.Z off main, and a dev branch for each open to-do in
+#   start    VERSION=X.Y.Z  release/vX.Y.Z off main, its merge-queue ruleset, and a dev branch for each open to-do in
 #                           the milestone vX.Y.Z
 #   pr                      on a dev branch: test what changed, push, and open (or update) its
 #                           pull request into the release branch its issue's milestone names.
@@ -26,6 +26,20 @@ start)
   need_version
   if git ls-remote --exit-code --heads origin "$rb" >/dev/null; then say "$rb exists"
   else git push -q origin "$(git rev-parse origin/main):refs/heads/$rb"; say "started $rb from main"; fi
+  # The merge queue needs a ruleset naming the branch: GitHub refuses it on release/** ("Wildcard
+  # ref names are not supported when merge queue is enabled"). The rest is release/**'s ruleset.
+  # After the branch: with the queue rule in place, even creating it is refused ("Changes must be
+  # made through the merge queue").
+  qname="merge queue: $rb"
+  if [ -n "$(gh api "repos/$R/rulesets" -q ".[] | select(.name==\"$qname\") | .id")" ]; then say "$qname exists"
+  else
+    jq -n --arg name "$qname" --arg ref "refs/heads/$rb" --arg method "${QUEUE_METHOD:-MERGE}" '{name: $name, target: "branch",
+      enforcement: "active", conditions: {ref_name: {include: [$ref], exclude: []}}, bypass_actors: [],
+      rules: [{type: "merge_queue", parameters: {check_response_timeout_minutes: 30, grouping_strategy: "ALLGREEN",
+        max_entries_to_build: 5, max_entries_to_merge: 5, merge_method: $method, min_entries_to_merge: 1,
+        min_entries_to_merge_wait_minutes: 0}}]}' | gh api -X POST "repos/$R/rulesets" --input - >/dev/null
+    say "$qname: a pull request merges only as the commit the queue tested"
+  fi
   git fetch -q origin "$rb"
   heads=$(git ls-remote --heads origin 'dev/*' | sed 's#.*refs/heads/##')
   m=$(gh api "repos/$R/milestones?state=open" -q ".[] | select(.title==\"$tag\") | .number")
