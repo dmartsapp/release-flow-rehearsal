@@ -8,7 +8,9 @@
 # It refuses: a missing attestation; one from another workflow, ref, commit or runner; a
 # predicate that names another repository, rc, commit or run; a stage that did not pass; a
 # changed checksum; a missing or an extra file; a file without its provenance or SBOM; a
-# version that is not the tag's; and, for a release, a Gate 2 approval from another rc's run.
+# version that is not the tag's; an rc whose commit is not on its release branch (a workflow named
+# rc.yaml can run from any branch or tag anyone pushes); and, for a release, a Gate 2 that is not
+# an approval of the release environment in this rc's own run.
 # DIR: check files already downloaded there (the rehearsal's tampering tests).
 set -euo pipefail
 rc=$1 commit=$2 mode=$3 dir=${4:-}
@@ -28,6 +30,11 @@ fi
 cd "$dir"
 tmp=$(mktemp -d)
 common=(-R "$R" --signer-workflow "$WF" --source-ref "refs/tags/$rc" --source-digest "$commit" --deny-self-hosted-runners)
+
+# 0. The commit came through the release branch: the merge gate, the queue, signed commits.
+st=$(gh api "repos/$R/compare/$commit...release/v$version" -q .status 2>/dev/null || echo missing)
+[[ "$st" =~ ^(identical|ahead)$ ]] || no "${commit:0:7} is not on release/v$version ($st): it did not come through the merge gate"
+ok "${commit:0:7} is on release/v$version"
 
 # 1. The release-ready attestation: signer, workflow, repository, ref, commit, runner, subject.
 [ -f SHA256SUMS ] || no "SHA256SUMS is missing"
@@ -93,8 +100,11 @@ if [ "$mode" = release ]; then
   rj=$(gh api "repos/$R/actions/runs/$run")
   [ "$(jq -r .head_branch <<<"$rj")" = "$rc" ] && [ "$(jq -r .head_sha <<<"$rj")" = "$commit" ] && [ "$(jq -r .path <<<"$rj")" = ".github/workflows/rc.yaml" ] ||
     no "run $run is not $rc's rc run"
+  # An approval of the release environment, not a job that merely carries the name.
+  by=$(gh api "repos/$R/actions/runs/$run/approvals" -q '[.[] | select(.state=="approved" and any(.environments[]; .name=="release")) | .user.login] | first // empty')
+  [ -n "$by" ] || no "Gate 2 has not approved $rc: run $run has no approval of the release environment"
   g2=$(gh api "repos/$R/actions/runs/$run/jobs?filter=latest" -q '[.jobs[] | select(.name=="Gate 2 (prod)")] | first | .conclusion // "missing"')
-  [ "$g2" = success ] || no "Gate 2 has not approved $rc in its own run $run ($g2)"
-  ok "Gate 2: approved in $rc's own run $run"
+  [ "$g2" = success ] || no "Gate 2 (prod) did not pass in $rc's run $run ($g2)"
+  ok "Gate 2: $by approved the release environment in $rc's own run $run"
 fi
 echo "verified: $rc (${commit:0:7}) may be published as a $mode"

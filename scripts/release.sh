@@ -18,6 +18,18 @@ die() { printf 'make release-%s: %s\n' "$cmd" "$*" >&2; exit 1; }
 slug() { tr '[:upper:]' '[:lower:]' <<<"$1" | tr -cs 'a-z0-9' '-' | sed 's/^-//; s/-$//' | cut -c1-40; }
 need_version() { [[ "${VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "give VERSION=X.Y.Z"; v=$VERSION; tag="v$v"; rb="release/$tag"; }
 behind_main() { git rev-list "$1..origin/main" --oneline; }   # commits on main that $1 lacks
+close_done() {   # the to-dos merged into $rb are in $tag: close them, and the milestone once empty
+  local m merged n pr left
+  m=$(gh api "repos/$R/milestones?state=open" -q ".[] | select(.title==\"$tag\") | .number"); [ -n "$m" ] || return 0
+  merged=$(gh pr list -R "$R" --state merged --base "$rb" --limit 200 --json number,headRefName -q '.[] | "\(.headRefName) \(.number)"')
+  for n in $(gh api "repos/$R/issues?milestone=$m&state=open&per_page=100" -q '.[] | select(.pull_request|not) | .number'); do
+    pr=$(awk -v p="dev/$n-" 'index($1, p) == 1 {print $2; exit}' <<<"$merged"); [ -n "$pr" ] || continue
+    gh issue close "$n" -R "$R" --comment "Released in $tag (merged into $rb by #$pr)." >/dev/null; say "to-do #$n: closed, released in $tag"
+  done
+  left=$(gh api "repos/$R/milestones/$m" -q .open_issues)
+  if [ "$left" = 0 ]; then gh api -X PATCH "repos/$R/milestones/$m" -f state=closed >/dev/null; say "milestone $tag closed"
+  else say "milestone $tag: $left to-dos still open - move them to the next release's milestone"; fi
+}
 cmd=${1:?usage: release.sh start|pr|rc|promote}
 git fetch -q origin --tags --prune
 
@@ -42,10 +54,12 @@ start)
   fi
   git fetch -q origin "$rb"
   heads=$(git ls-remote --heads origin 'dev/*' | sed 's#.*refs/heads/##')
+  merged=$(gh pr list -R "$R" --state merged --base "$rb" --limit 200 --json headRefName -q '.[].headRefName')
   m=$(gh api "repos/$R/milestones?state=open" -q ".[] | select(.title==\"$tag\") | .number")
   [ -n "$m" ] || die "no open milestone $tag: its to-dos are its issues"
   gh api "repos/$R/issues?milestone=$m&state=open&per_page=100" -q '.[] | select(.pull_request|not) | "\(.number)\t\(.title)"' |
   while IFS=$'\t' read -r n title; do
+    if grep -q "^dev/$n-" <<<"$merged"; then say "to-do #$n: merged into $rb"; continue; fi
     if grep -q "^dev/$n-" <<<"$heads"; then say "to-do #$n: $(grep "^dev/$n-" <<<"$heads") (exists)"; continue; fi
     db="dev/$n-$(slug "$title")"
     git push -q origin "$(git rev-parse "origin/$rb"):refs/heads/$db"; say "to-do #$n: $db"
@@ -90,7 +104,8 @@ rc)
   say "pushed $rc on $rb's tip ${tip:0:7}: its run tests, builds and attests it into a camera-ready draft" ;;
 promote)
   need_version
-  rc=${RC:-$(git tag -l "$tag-rc.*" | sort -V | tail -1)}; [ -n "$rc" ] || die "no rc of $tag yet (make release-rc VERSION=$v)"
+  # The newest rc on the release branch: an rc tag elsewhere did not come through the merge gate.
+  rc=${RC:-$(git tag -l "$tag-rc.*" --merged "origin/$rb" | sort -V | tail -1)}; [ -n "$rc" ] || die "no rc of $tag on $rb yet (make release-rc VERSION=$v)"
   commit=$(git rev-list -n1 "$rc")
   if [ -n "$(behind_main "$commit")" ]; then
     die "main has commits $rc lacks - promoting it would undo them: $(behind_main "$commit" | tr '\n' ';'). make release-pr FROM=main VERSION=$v, then a new rc"
@@ -105,6 +120,7 @@ promote)
     git push -q --atomic origin "$commit:refs/heads/main" "refs/tags/$tag"
     if [ $moved = no ]; then gh workflow run publish.yaml -R "$R" --ref main >/dev/null; say "main was already at $rc: started main's publish run for $tag"
     else say "main is at $tag: main's run publishes it"; fi
+    close_done
   fi ;;
 *) die "unknown: $cmd" ;;
 esac
